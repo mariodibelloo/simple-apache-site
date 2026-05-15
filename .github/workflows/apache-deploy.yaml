@@ -1,0 +1,108 @@
+name: Apache Deploy
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'public-html/**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy to production (SSH + rsync)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install rsync and ssh
+        run: sudo apt-get update && sudo apt-get install -y rsync openssh-client
+
+      - name: Start ssh-agent and add private key
+        uses: webfactory/ssh-agent@v0.5.4
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Setup known_hosts
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+          KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          if [ -n "$KNOWN_HOSTS" ]; then
+            echo "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p ${REMOTE_PORT:-22} -H "$REMOTE_HOST" >> ~/.ssh/known_hosts
+          fi
+
+      - name: Sync files to remote (atomic deploy)
+        env:
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PATH: ${{ secrets.REMOTE_PATH }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes"
+          RSYNC_SSH_COMMAND="ssh -p ${REMOTE_PORT:-22} $SSH_OPTS"
+
+          TMPNAME=$(date +%s)
+          TMPDIR="/tmp/site-${TMPNAME}"
+
+          # Push to temporary dir on remote
+          rsync -a --delete --timeout=30 -e "$RSYNC_SSH_COMMAND" public-html/ ${REMOTE_USER}@${REMOTE_HOST}:$TMPDIR/
+
+          # Prepare releases directory and move new release into place
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "sudo mkdir -p ${REMOTE_PATH}_releases && sudo mv $TMPDIR ${REMOTE_PATH}_releases/${TMPNAME}"
+
+          # Atomically switch current release
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "sudo ln -sfn ${REMOTE_PATH}_releases/${TMPNAME} ${REMOTE_PATH}_current"
+
+          # Sync current release to the final path (ensures proper permissions via sudo)
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "sudo rsync -a --delete ${REMOTE_PATH}_current/ ${REMOTE_PATH}/"
+
+          # Ensure ownership and restart the webserver (limit sudo rights where possible)
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "sudo chown -R www-data:www-data ${REMOTE_PATH} || true"
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "sudo systemctl restart apache2 || sudo service apache2 restart || true"
+
+          # Cleanup older releases (keep last 5)
+          ssh -p ${REMOTE_PORT:-22} $SSH_OPTS ${REMOTE_USER}@${REMOTE_HOST} "cd ${REMOTE_PATH}_releases && ls -1t | tail -n +6 | xargs -r sudo rm -rf --"
+
+      - name: Health check (retry)
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+        run: |
+          set -e
+          MAX_RETRIES=5
+          URL="http://${REMOTE_HOST}/"
+          i=0
+          until [ $i -ge $MAX_RETRIES ]
+          do
+            if curl -fsS --max-time 10 "$URL" ; then
+              echo "Health check passed"
+              exit 0
+            fi
+            i=$((i+1))
+            echo "Healthcheck attempt $i failed, retrying..."
+            sleep $((i * 2))
+          done
+          echo 'Health check failed after retries' >&2
+          exit 1
+
+# Required repository secrets:
+# - SSH_PRIVATE_KEY : Private key (PEM) for the deploy user (add without passphrase)
+# - REMOTE_HOST     : Remote server IP or hostname
+# - REMOTE_USER     : Remote user with sudo privileges for deploy commands
+# - REMOTE_PATH     : Absolute target path on the remote server (e.g. /var/www/mysite)
+# - REMOTE_PORT     : (optional) SSH port, default 22
+# - KNOWN_HOSTS     : (optional) ssh known_hosts entry or fingerprint to avoid ssh-keyscan
+
+
